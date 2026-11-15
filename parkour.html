@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>酷跑</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #1b1f2a; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { width: min(100vw, calc(100vh * 16 / 9), 960px); aspect-ratio: 16 / 9; background: #87ceeb; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="game" width="800" height="450"></canvas>
+<script id="logic">
+// 纯逻辑（不依赖 DOM），测试会从本文件中提取这一块
+const ParkourLogic = (function () {
+  const GROUND_Y = 300; // 地面的 y 坐标
+  const GRAVITY = 1800; // px/s^2
+  const JUMP_V = 620; // 起跳初速度 px/s
+  const MAX_JUMPS = 2; // 二段跳
+  const BASE_SPEED = 260; // px/s
+  const MAX_SPEED = 620;
+  const SPEED_PER_PX = 0.02; // 每跑 1px 增加的速度
+
+  function makePlayer() {
+    // y 是脚底位置
+    return { x: 80, y: GROUND_Y, vy: 0, jumps: 0, w: 34, h: 50 };
+  }
+
+  function playerRect(p) {
+    return { x: p.x, y: p.y - p.h, w: p.w, h: p.h };
+  }
+
+  function jump(p) {
+    if (p.jumps >= MAX_JUMPS) return false;
+    p.vy = -JUMP_V;
+    p.jumps += 1;
+    return true;
+  }
+
+  function stepPlayer(p, dt) {
+    p.vy += GRAVITY * dt;
+    p.y += p.vy * dt;
+    if (p.y >= GROUND_Y) {
+      p.y = GROUND_Y;
+      p.vy = 0;
+      p.jumps = 0;
+    }
+  }
+
+  function onGround(p) {
+    return p.y >= GROUND_Y;
+  }
+
+  function speedAt(distance) {
+    return Math.min(MAX_SPEED, BASE_SPEED + distance * SPEED_PER_PX);
+  }
+
+  function rectsOverlap(a, b) {
+    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+  }
+
+  // 碰撞盒略小于外观，避免“擦边死”的挫败感
+  function shrink(r, m) {
+    return { x: r.x + m, y: r.y + m, w: r.w - 2 * m, h: r.h - 2 * m };
+  }
+
+  function hits(p, obstacle, margin = 4) {
+    return rectsOverlap(shrink(playerRect(p), margin), shrink(obstacle, margin));
+  }
+
+  // rng 返回 [0,1)，便于测试注入
+  function makeObstacle(rng, x) {
+    if (rng() < 0.65) {
+      const h = 36 + Math.floor(rng() * 30); // 36~65，单跳可越过
+      return { type: "ground", x, y: GROUND_Y - h, w: 28 + Math.floor(rng() * 20), h };
+    }
+    // 空中障碍：站着能从下面过，跳起来会撞
+    return { type: "air", x, y: GROUND_Y - 100, w: 40, h: 30 };
+  }
+
+  // 两个障碍之间的间隔，随速度拉长，保证来得及落地再起跳
+  function nextGap(rng, speed) {
+    return speed * (0.9 + rng() * 0.9);
+  }
+
+  return {
+    GROUND_Y,
+    MAX_JUMPS,
+    makePlayer,
+    playerRect,
+    jump,
+    stepPlayer,
+    onGround,
+    speedAt,
+    rectsOverlap,
+    hits,
+    makeObstacle,
+    nextGap,
+  };
+})();
+</script>
+<script>
+(function () {
+  const L = ParkourLogic;
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width, H = canvas.height;
+
+  let best = 0;
+  try { best = Number(localStorage.getItem("parkour-best")) || 0; } catch (e) {}
+
+  let state, player, obstacles, distance, speed, untilSpawn, last, clouds, hills;
+
+  function reset() {
+    player = L.makePlayer();
+    obstacles = [];
+    distance = 0;
+    speed = L.speedAt(0);
+    untilSpawn = 400;
+    clouds = Array.from({ length: 5 }, (_, i) => ({ x: i * 180, y: 30 + Math.random() * 90, s: 0.4 + Math.random() * 0.4 }));
+    hills = Array.from({ length: 6 }, (_, i) => ({ x: i * 170, h: 50 + Math.random() * 60 }));
+  }
+
+  function start() { reset(); state = "playing"; }
+
+  let overAt = 0; // 结束时刻，用于防止连按直接跳过结束界面
+
+  function press() {
+    if (state === "playing") L.jump(player);
+    else if (state === "ready" || performance.now() - overAt > 400) start();
+  }
+
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "Space" || e.code === "ArrowUp") { e.preventDefault(); if (!e.repeat) press(); }
+  });
+  canvas.addEventListener("pointerdown", (e) => { e.preventDefault(); press(); });
+
+  function gameOver() {
+    state = "over";
+    overAt = performance.now();
+    const score = Math.floor(distance / 10);
+    if (score > best) {
+      best = score;
+      try { localStorage.setItem("parkour-best", String(best)); } catch (e) {}
+    }
+  }
+
+  function update(dt) {
+    speed = L.speedAt(distance);
+    const dx = speed * dt;
+    distance += dx;
+    L.stepPlayer(player, dt);
+
+    untilSpawn -= dx;
+    if (untilSpawn <= 0) {
+      obstacles.push(L.makeObstacle(Math.random, W + 20));
+      untilSpawn = L.nextGap(Math.random, speed);
+    }
+    for (const o of obstacles) o.x -= dx;
+    obstacles = obstacles.filter((o) => o.x + o.w > -10);
+
+    for (const c of clouds) { c.x -= dx * c.s * 0.3; if (c.x < -80) c.x += W + 160; }
+    for (const h of hills) { h.x -= dx * 0.3; if (h.x < -170) h.x += 6 * 170; }
+
+    if (obstacles.some((o) => L.hits(player, o))) gameOver();
+  }
+
+  function draw() {
+    const sky = ctx.createLinearGradient(0, 0, 0, L.GROUND_Y);
+    sky.addColorStop(0, "#5fb4e8"); sky.addColorStop(1, "#cdeefd");
+    ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+
+    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    for (const c of clouds) { ctx.beginPath(); ctx.ellipse(c.x, c.y, 40, 14, 0, 0, Math.PI * 2); ctx.fill(); }
+
+    ctx.fillStyle = "#8fc79a";
+    for (const h of hills) { ctx.beginPath(); ctx.ellipse(h.x + 85, L.GROUND_Y, 110, h.h, 0, Math.PI, 0); ctx.fill(); }
+
+    ctx.fillStyle = "#6b4f35"; ctx.fillRect(0, L.GROUND_Y, W, H - L.GROUND_Y);
+    ctx.fillStyle = "#4caf50"; ctx.fillRect(0, L.GROUND_Y, W, 8);
+    ctx.fillStyle = "#5a422d";
+    for (let x = -(distance % 40); x < W; x += 40) ctx.fillRect(x, L.GROUND_Y + 30, 20, 4);
+
+    for (const o of obstacles) {
+      ctx.fillStyle = o.type === "air" ? "#8e44ad" : "#c0392b";
+      ctx.fillRect(o.x, o.y, o.w, o.h);
+    }
+
+    const r = L.playerRect(player);
+    ctx.fillStyle = "#f5b041"; ctx.fillRect(r.x, r.y, r.w, r.h);
+    ctx.fillStyle = "#fff"; ctx.fillRect(r.x + 20, r.y + 10, 9, 9);
+    ctx.fillStyle = "#222"; ctx.fillRect(r.x + 24, r.y + 13, 4, 4);
+
+    ctx.fillStyle = "#1b1f2a"; ctx.font = "bold 22px sans-serif"; ctx.textAlign = "left";
+    ctx.fillText(`距离 ${Math.floor(distance / 10)} m`, 16, 32);
+    ctx.textAlign = "right"; ctx.fillText(`最高 ${best} m`, W - 16, 32);
+
+    if (state !== "playing") {
+      ctx.fillStyle = "rgba(0,0,0,0.5)"; ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = "#fff"; ctx.textAlign = "center";
+      ctx.font = "bold 44px sans-serif";
+      ctx.fillText(state === "over" ? "撞到了！" : "酷跑", W / 2, H / 2 - 20);
+      ctx.font = "22px sans-serif";
+      if (state === "over") ctx.fillText(`本次 ${Math.floor(distance / 10)} m`, W / 2, H / 2 + 14);
+      ctx.fillText("空格 / 点击屏幕 " + (state === "over" ? "重新开始" : "开始，空中可二段跳"), W / 2, H / 2 + 50);
+    }
+  }
+
+  function frame(t) {
+    const dt = Math.min(0.033, (t - last) / 1000 || 0);
+    last = t;
+    if (state === "playing") update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  reset();
+  state = "ready";
+  requestAnimationFrame((t) => { last = t; frame(t); });
+
+  // 供自动化验证读取
+  window.__parkour = { get state() { return state; }, get score() { return Math.floor(distance / 10); } };
+})();
+</script>
+</body>
+</html>
