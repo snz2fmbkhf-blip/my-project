@@ -13,8 +13,9 @@
 <body>
 <canvas id="game" width="800" height="450"></canvas>
 <script id="logic">
-// 纯逻辑（不依赖 DOM），测试会从本文件中提取这一块
+// 纯逻辑（不依赖 DOM），测试和模拟器会从本文件中提取这一块
 const ParkourLogic = (function () {
+  const W = 800; // 画布宽度，障碍从右侧画外生成
   const GROUND_Y = 300; // 地面的 y 坐标
   const GRAVITY = 1800; // px/s^2
   const JUMP_V = 620; // 起跳初速度 px/s
@@ -22,35 +23,47 @@ const ParkourLogic = (function () {
   const BASE_SPEED = 260; // px/s
   const MAX_SPEED = 620;
   const SPEED_PER_PX = 0.02; // 每跑 1px 增加的速度
+  const JUMP_AIR = (2 * JUMP_V) / GRAVITY; // 单跳滞空 ≈0.69s
+  const SPIKE_TRIGGER_T = 0.9; // 地刺在玩家还有这么多秒到达时开始预警
+  const SPIKE_WARN_T = 0.4; // 预警持续时间，之后弹出
+  const PIT_DEPTH = 30; // 掉下去超过这个深度算死
+
+  // 各类障碍的解锁距离（px，显示时 /10 为米）
+  const UNLOCK = { pit: 1000, wall: 2000, cluster: 3000, bird: 4000, spike: 5000 };
 
   function makePlayer() {
     // y 是脚底位置
     return { x: 80, y: GROUND_Y, vy: 0, jumps: 0, w: 34, h: 50 };
   }
 
+  function makeWorld() {
+    return {
+      player: makePlayer(),
+      obstacles: [],
+      distance: 0,
+      speed: BASE_SPEED,
+      time: 0,
+      untilSpawn: 400,
+      spawn: true, // 测试里可以关掉自动生成
+      dead: false,
+      cause: null,
+    };
+  }
+
   function playerRect(p) {
     return { x: p.x, y: p.y - p.h, w: p.w, h: p.h };
   }
 
+  function onGround(p) {
+    return p.y >= GROUND_Y;
+  }
+
   function jump(p) {
     if (p.jumps >= MAX_JUMPS) return false;
+    if (p.y > GROUND_Y + 0.5) return false; // 已经掉进坑里
     p.vy = -JUMP_V;
     p.jumps += 1;
     return true;
-  }
-
-  function stepPlayer(p, dt) {
-    p.vy += GRAVITY * dt;
-    p.y += p.vy * dt;
-    if (p.y >= GROUND_Y) {
-      p.y = GROUND_Y;
-      p.vy = 0;
-      p.jumps = 0;
-    }
-  }
-
-  function onGround(p) {
-    return p.y >= GROUND_Y;
   }
 
   function speedAt(distance) {
@@ -66,38 +79,181 @@ const ParkourLogic = (function () {
     return { x: r.x + m, y: r.y + m, w: r.w - 2 * m, h: r.h - 2 * m };
   }
 
-  function hits(p, obstacle, margin = 4) {
-    return rectsOverlap(shrink(playerRect(p), margin), shrink(obstacle, margin));
+  // 障碍当前是否有实体碰撞盒（坑没有，地刺弹出后才有）
+  function solid(o) {
+    if (o.type === "pit") return false;
+    if (o.type === "spike") return o.state === "up";
+    return true;
   }
 
-  // rng 返回 [0,1)，便于测试注入
-  function makeObstacle(rng, x) {
-    if (rng() < 0.65) {
+  function hits(p, o, margin = 4) {
+    return solid(o) && rectsOverlap(shrink(playerRect(p), margin), shrink(o, margin));
+  }
+
+  function overPit(w) {
+    const cx = w.player.x + w.player.w / 2;
+    return w.obstacles.some((o) => o.type === "pit" && cx >= o.x && cx <= o.x + o.w);
+  }
+
+  // ---- 障碍生成 ----
+  // 每个生成器返回 { obstacles, width, needsDouble }；宽度/间距按“秒 × 当前速度”定义，
+  // 否则固定像素的障碍会随着提速变得更容易越过。
+
+  const GEN = {
+    block(rng, x) {
       const h = 36 + Math.floor(rng() * 30); // 36~65，单跳可越过
-      return { type: "ground", x, y: GROUND_Y - h, w: 28 + Math.floor(rng() * 20), h };
-    }
-    // 空中障碍：站着能从下面过，跳起来会撞
-    return { type: "air", x, y: GROUND_Y - 100, w: 40, h: 30 };
+      const w = 28 + Math.floor(rng() * 20);
+      return { obstacles: [{ type: "block", x, y: GROUND_Y - h, w, h }], width: w, needsDouble: false };
+    },
+    air(rng, x) {
+      // 站着能从下面过，跳起来会撞
+      return { obstacles: [{ type: "air", x, y: GROUND_Y - 100, w: 40, h: 30 }], width: 40, needsDouble: false };
+    },
+    pit(rng, x, speed) {
+      const wide = rng() < 0.4;
+      const w = Math.round(speed * (wide ? 0.85 : 0.4)); // 窄坑单跳，宽坑要二段跳
+      return { obstacles: [{ type: "pit", x, y: GROUND_Y, w, h: 0, wide }], width: w, needsDouble: wide };
+    },
+    wall(rng, x) {
+      const h = 150; // 单跳顶点 ≈107px，必须二段跳
+      return { obstacles: [{ type: "wall", x, y: GROUND_Y - h, w: 30, h }], width: 30, needsDouble: true };
+    },
+    cluster(rng, x, speed) {
+      // 2~3 个矮块，整体跨度 0.2s，一跳跨过（再宽起跳窗口就太窄了）
+      const n = 2 + Math.floor(rng() * 2);
+      const span = Math.round(speed * 0.2);
+      const bw = 22;
+      const obstacles = [];
+      for (let i = 0; i < n; i++) {
+        const h = 36 + Math.floor(rng() * 9);
+        const bx = x + Math.round((i * (span - bw)) / (n - 1));
+        obstacles.push({ type: "block", cluster: true, x: bx, y: GROUND_Y - h, w: bw, h });
+      }
+      return { obstacles, width: span, needsDouble: false };
+    },
+    bird(rng, x, speed) {
+      // 上下摆动的空中障碍：高位时从下面过，低位时跳过去。
+      // 鸟比地面滚动快 vx。把生成点后移 catch，使它和一个从 x 以地面速度滚动的参照点
+      // 同时到达玩家前沿（x=114）；catch 计入宽度，这样它前后的间隔都不会被追上吃掉。
+      const vx = 80;
+      const catch_ = Math.round((vx * (x - 114)) / speed);
+      return {
+        obstacles: [{ type: "bird", x: x + catch_, y: GROUND_Y - 94, w: 40, h: 28, baseY: GROUND_Y - 80, amp: 45, omega: (2 * Math.PI) / 1.3, phase: rng() * Math.PI * 2, vx }],
+        width: catch_ + 40,
+        needsDouble: false,
+      };
+    },
+    spike(rng, x) {
+      // 陷阱：藏在地面，玩家接近时先预警再弹出
+      return { obstacles: [{ type: "spike", x, y: GROUND_Y - 38, w: 36, h: 38, state: "hidden", t: 0 }], width: 36, needsDouble: false };
+    },
+  };
+
+  function availableTypes(distance) {
+    const types = ["block", "block", "air"]; // block 权重 2
+    for (const t of Object.keys(UNLOCK)) if (distance >= UNLOCK[t]) types.push(t);
+    return types;
   }
 
-  // 两个障碍之间的间隔，随速度拉长，保证来得及落地再起跳
-  function nextGap(rng, speed) {
-    return speed * (0.9 + rng() * 0.9);
+  function makeObstacles(rng, x, speed, distance) {
+    const types = availableTypes(distance);
+    const type = types[Math.floor(rng() * types.length)];
+    return GEN[type](rng, x, speed);
+  }
+
+  // 两个障碍之间的间隔（从前一个的后沿算起），随速度拉长，保证来得及落地再起跳；
+  // 需要二段跳的障碍后面多留 0.7s：二段跳滞空最长 ≈1.38s，落地后还得来得及为下一个起跳
+  function nextGap(rng, speed, needsDouble = false) {
+    return speed * (0.9 + rng() * 0.9 + (needsDouble ? 0.7 : 0));
+  }
+
+  function birdY(o, time) {
+    return o.baseY - o.h / 2 + o.amp * Math.sin(o.phase + o.omega * time);
+  }
+
+  // 世界前进一帧。rng 返回 [0,1)，便于测试注入
+  function step(w, dt, rng = Math.random) {
+    if (w.dead) return;
+    w.time += dt;
+    w.speed = speedAt(w.distance);
+    const dx = w.speed * dt;
+    w.distance += dx;
+
+    const p = w.player;
+    p.vy += GRAVITY * dt;
+    p.y += p.vy * dt;
+    if (p.y >= GROUND_Y) {
+      if (overPit(w)) {
+        if (p.y > GROUND_Y + PIT_DEPTH) {
+          w.dead = true;
+          w.cause = "pit";
+        }
+      } else {
+        p.y = GROUND_Y;
+        p.vy = 0;
+        p.jumps = 0;
+      }
+    }
+
+    for (const o of w.obstacles) {
+      o.x -= dx;
+      if (o.type === "bird") {
+        o.x -= o.vx * dt;
+        o.y = birdY(o, w.time);
+      } else if (o.type === "spike") {
+        if (o.state === "hidden" && o.x - (p.x + p.w) < SPIKE_TRIGGER_T * w.speed) {
+          o.state = "warn";
+          o.t = 0;
+        } else if (o.state === "warn") {
+          o.t += dt;
+          if (o.t >= SPIKE_WARN_T) o.state = "up";
+        }
+      }
+    }
+    w.obstacles = w.obstacles.filter((o) => o.x + o.w > -10);
+
+    if (w.spawn) {
+      w.untilSpawn -= dx;
+      if (w.untilSpawn <= 0) {
+        const g = makeObstacles(rng, W + 20, w.speed, w.distance);
+        w.obstacles.push(...g.obstacles);
+        w.untilSpawn = g.width + nextGap(rng, w.speed, g.needsDouble);
+      }
+    }
+
+    if (!w.dead) {
+      const hit = w.obstacles.find((o) => hits(p, o));
+      if (hit) {
+        w.dead = true;
+        w.cause = hit.type;
+      }
+    }
   }
 
   return {
+    W,
     GROUND_Y,
     MAX_JUMPS,
+    JUMP_AIR,
+    SPIKE_TRIGGER_T,
+    SPIKE_WARN_T,
+    UNLOCK,
+    GEN,
     makePlayer,
+    makeWorld,
     playerRect,
-    jump,
-    stepPlayer,
     onGround,
+    jump,
     speedAt,
     rectsOverlap,
+    solid,
     hits,
-    makeObstacle,
+    overPit,
+    availableTypes,
+    makeObstacles,
     nextGap,
+    birdY,
+    step,
   };
 })();
 </script>
@@ -111,24 +267,19 @@ const ParkourLogic = (function () {
   let best = 0;
   try { best = Number(localStorage.getItem("parkour-best")) || 0; } catch (e) {}
 
-  let state, player, obstacles, distance, speed, untilSpawn, last, clouds, hills;
+  let state, world, last, clouds, hills;
+  let overAt = 0; // 结束时刻，用于防止连按直接跳过结束界面
 
   function reset() {
-    player = L.makePlayer();
-    obstacles = [];
-    distance = 0;
-    speed = L.speedAt(0);
-    untilSpawn = 400;
+    world = L.makeWorld();
     clouds = Array.from({ length: 5 }, (_, i) => ({ x: i * 180, y: 30 + Math.random() * 90, s: 0.4 + Math.random() * 0.4 }));
     hills = Array.from({ length: 6 }, (_, i) => ({ x: i * 170, h: 50 + Math.random() * 60 }));
   }
 
   function start() { reset(); state = "playing"; }
 
-  let overAt = 0; // 结束时刻，用于防止连按直接跳过结束界面
-
   function press() {
-    if (state === "playing") L.jump(player);
+    if (state === "playing") L.jump(world.player);
     else if (state === "ready" || performance.now() - overAt > 400) start();
   }
 
@@ -137,34 +288,80 @@ const ParkourLogic = (function () {
   });
   canvas.addEventListener("pointerdown", (e) => { e.preventDefault(); press(); });
 
+  function score() { return Math.floor(world.distance / 10); }
+
   function gameOver() {
     state = "over";
     overAt = performance.now();
-    const score = Math.floor(distance / 10);
-    if (score > best) {
-      best = score;
+    if (score() > best) {
+      best = score();
       try { localStorage.setItem("parkour-best", String(best)); } catch (e) {}
     }
   }
 
   function update(dt) {
-    speed = L.speedAt(distance);
-    const dx = speed * dt;
-    distance += dx;
-    L.stepPlayer(player, dt);
-
-    untilSpawn -= dx;
-    if (untilSpawn <= 0) {
-      obstacles.push(L.makeObstacle(Math.random, W + 20));
-      untilSpawn = L.nextGap(Math.random, speed);
-    }
-    for (const o of obstacles) o.x -= dx;
-    obstacles = obstacles.filter((o) => o.x + o.w > -10);
-
+    const before = world.distance;
+    L.step(world, dt);
+    const dx = world.distance - before;
     for (const c of clouds) { c.x -= dx * c.s * 0.3; if (c.x < -80) c.x += W + 160; }
     for (const h of hills) { h.x -= dx * 0.3; if (h.x < -170) h.x += 6 * 170; }
+    if (world.dead) gameOver();
+  }
 
-    if (obstacles.some((o) => L.hits(player, o))) gameOver();
+  function drawObstacle(o) {
+    switch (o.type) {
+      case "block":
+        ctx.fillStyle = o.cluster ? "#e67e22" : "#c0392b";
+        ctx.fillRect(o.x, o.y, o.w, o.h);
+        break;
+      case "air":
+        ctx.fillStyle = "#8e44ad";
+        ctx.fillRect(o.x, o.y, o.w, o.h);
+        break;
+      case "wall":
+        ctx.fillStyle = "#34495e";
+        ctx.fillRect(o.x, o.y, o.w, o.h);
+        ctx.fillStyle = "#2c3e50";
+        for (let y = o.y + 10; y < o.y + o.h; y += 20) ctx.fillRect(o.x, y, o.w, 3);
+        break;
+      case "pit":
+        ctx.fillStyle = "#1b1f2a";
+        ctx.fillRect(o.x, L.GROUND_Y, o.w, H - L.GROUND_Y);
+        break;
+      case "bird": {
+        const flap = Math.sin(performance.now() / 80) * 8;
+        ctx.fillStyle = "#2c3e50";
+        ctx.beginPath();
+        ctx.moveTo(o.x, o.y + o.h / 2);
+        ctx.lineTo(o.x + o.w / 2, o.y + o.h / 2 - flap);
+        ctx.lineTo(o.x + o.w, o.y + o.h / 2);
+        ctx.lineTo(o.x + o.w / 2, o.y + o.h / 2 + 10);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = "#f1c40f";
+        ctx.fillRect(o.x - 6, o.y + o.h / 2 - 2, 7, 4);
+        break;
+      }
+      case "spike":
+        if (o.state === "warn") {
+          // 预警：地面冒红点
+          const blink = Math.floor(o.t / 0.1) % 2 === 0;
+          ctx.fillStyle = blink ? "#e74c3c" : "#ff8a80";
+          for (let i = 0; i < 3; i++) ctx.fillRect(o.x + 4 + i * 12, L.GROUND_Y - 4, 6, 4);
+        } else if (o.state === "up") {
+          ctx.fillStyle = "#bdc3c7";
+          ctx.beginPath();
+          for (let i = 0; i < 3; i++) {
+            const sx = o.x + i * (o.w / 3);
+            ctx.moveTo(sx, L.GROUND_Y);
+            ctx.lineTo(sx + o.w / 6, o.y);
+            ctx.lineTo(sx + o.w / 3, L.GROUND_Y);
+          }
+          ctx.closePath();
+          ctx.fill();
+        }
+        break;
+    }
   }
 
   function draw() {
@@ -181,30 +378,31 @@ const ParkourLogic = (function () {
     ctx.fillStyle = "#6b4f35"; ctx.fillRect(0, L.GROUND_Y, W, H - L.GROUND_Y);
     ctx.fillStyle = "#4caf50"; ctx.fillRect(0, L.GROUND_Y, W, 8);
     ctx.fillStyle = "#5a422d";
-    for (let x = -(distance % 40); x < W; x += 40) ctx.fillRect(x, L.GROUND_Y + 30, 20, 4);
+    for (let x = -(world.distance % 40); x < W; x += 40) ctx.fillRect(x, L.GROUND_Y + 30, 20, 4);
 
-    for (const o of obstacles) {
-      ctx.fillStyle = o.type === "air" ? "#8e44ad" : "#c0392b";
-      ctx.fillRect(o.x, o.y, o.w, o.h);
-    }
+    // 先画坑（覆盖地面），再画其他
+    for (const o of world.obstacles) if (o.type === "pit") drawObstacle(o);
+    for (const o of world.obstacles) if (o.type !== "pit") drawObstacle(o);
 
-    const r = L.playerRect(player);
+    const r = L.playerRect(world.player);
     ctx.fillStyle = "#f5b041"; ctx.fillRect(r.x, r.y, r.w, r.h);
     ctx.fillStyle = "#fff"; ctx.fillRect(r.x + 20, r.y + 10, 9, 9);
     ctx.fillStyle = "#222"; ctx.fillRect(r.x + 24, r.y + 13, 4, 4);
 
     ctx.fillStyle = "#1b1f2a"; ctx.font = "bold 22px sans-serif"; ctx.textAlign = "left";
-    ctx.fillText(`距离 ${Math.floor(distance / 10)} m`, 16, 32);
+    ctx.fillText(`距离 ${score()} m`, 16, 32);
     ctx.textAlign = "right"; ctx.fillText(`最高 ${best} m`, W - 16, 32);
 
     if (state !== "playing") {
       ctx.fillStyle = "rgba(0,0,0,0.5)"; ctx.fillRect(0, 0, W, H);
       ctx.fillStyle = "#fff"; ctx.textAlign = "center";
       ctx.font = "bold 44px sans-serif";
-      ctx.fillText(state === "over" ? "撞到了！" : "酷跑", W / 2, H / 2 - 20);
+      ctx.fillText(state === "over" ? "撞到了！" : "酷跑", W / 2, H / 2 - 30);
       ctx.font = "22px sans-serif";
-      if (state === "over") ctx.fillText(`本次 ${Math.floor(distance / 10)} m`, W / 2, H / 2 + 14);
-      ctx.fillText("空格 / 点击屏幕 " + (state === "over" ? "重新开始" : "开始，空中可二段跳"), W / 2, H / 2 + 50);
+      if (state === "over") ctx.fillText(`本次 ${score()} m`, W / 2, H / 2 + 6);
+      ctx.fillText("空格 / 点击屏幕 " + (state === "over" ? "重新开始" : "开始"), W / 2, H / 2 + 42);
+      ctx.font = "18px sans-serif";
+      ctx.fillText("空中可二段跳 · 高墙和宽坑要二段跳 · 看到地面红点快跳", W / 2, H / 2 + 76);
     }
   }
 
@@ -221,7 +419,7 @@ const ParkourLogic = (function () {
   requestAnimationFrame((t) => { last = t; frame(t); });
 
   // 供自动化验证读取
-  window.__parkour = { get state() { return state; }, get score() { return Math.floor(distance / 10); } };
+  window.__parkour = { get state() { return state; }, get score() { return score(); }, get world() { return world; } };
 })();
 </script>
 </body>
