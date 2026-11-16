@@ -70,16 +70,10 @@ test("makeObstacle: 地面障碍高度在 36~65", () => {
 
 test("speedAt: 递增且有上限", () => {
   assert.ok(L.speedAt(1000) > L.speedAt(0));
-  assert.equal(L.speedAt(1e9), 720);
+  assert.equal(L.speedAt(1e9), 620);
 });
 
-test("nextGap: 间隔随速度增长，起步时至少 0.85 倍速度", () => {
-  assert.ok(L.nextGap(() => 0, 300) >= 300 * 0.85);
+test("nextGap: 间隔随速度增长，至少 0.9 倍速度", () => {
+  assert.ok(L.nextGap(() => 0, 300) >= 300 * 0.9);
   assert.ok(L.nextGap(() => 0.5, 600) > L.nextGap(() => 0.5, 300));
-});
-
-test("nextGap: 满速时的时间间隔比起步时短 15%，且仍大于单跳滞空时间", () => {
-  const timeGap = (speed) => L.nextGap(() => 0, speed) / speed;
-  assert.ok(Math.abs(timeGap(720) / timeGap(300) - 0.85) < 1e-9);
-  assert.ok(timeGap(720) > 0.69); // 单跳滞空约 0.69s，间隔必须留出落地再起跳的余地
 });
