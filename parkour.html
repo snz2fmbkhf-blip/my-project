@@ -19,9 +19,9 @@ const ParkourLogic = (function () {
   const GRAVITY = 1800; // px/s^2
   const JUMP_V = 620; // 起跳初速度 px/s
   const MAX_JUMPS = 2; // 二段跳
-  const BASE_SPEED = 260; // px/s
-  const MAX_SPEED = 620;
-  const SPEED_PER_PX = 0.02; // 每跑 1px 增加的速度
+  const BASE_SPEED = 300; // px/s
+  const MAX_SPEED = 720;
+  const SPEED_PER_PX = 0.035; // 每跑 1px 增加的速度
 
   function makePlayer() {
     // y 是脚底位置
@@ -82,7 +82,10 @@ const ParkourLogic = (function () {
 
   // 两个障碍之间的间隔，随速度拉长，保证来得及落地再起跳
   function nextGap(rng, speed) {
-    return speed * (0.9 + rng() * 0.9);
+    // 时间间隔随速度收紧（最多 15%），否则提速只会让固定宽度的障碍更容易越过；
+    // 满速时最小间隔 0.85*0.85≈0.72s，仍大于单跳滞空时间 ≈0.69s
+    const t = Math.min(1, Math.max(0, (speed - BASE_SPEED) / (MAX_SPEED - BASE_SPEED)));
+    return speed * (0.85 + rng() * 0.65) * (1 - 0.15 * t);
   }
 
   return {
